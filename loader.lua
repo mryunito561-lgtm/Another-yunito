@@ -11,7 +11,7 @@ local LocalPlayer = Players.LocalPlayer
 local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
 local Backpack    = LocalPlayer:WaitForChild("Backpack")
 
-local REPO_RAW = "https://raw.githubusercontent.com/TU_USER/TU_REPO/main/"
+local REPO_RAW = "https://raw.githubusercontent.com/mryunito561-lgtm/Another-yunito/tree/main"
 
 -- leer el asset id de la animación desde el repo
 local function fetchId(name)
