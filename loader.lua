@@ -1,23 +1,19 @@
--- loader.lua v3 — sin publicar a Roblox.
--- 1. descarga RandyDance.rbxm de GitHub
--- 2. lo parsea como XML y construye un KeyframeSequence en runtime
--- 3. intenta registrarlo con KeyframeSequenceProvider para obtener un
---    rbxassetid:// temporal de cliente (no publicado, solo válido aquí)
--- 4. reproduce con LoadAnimation + el ID temporal
--- 5. reproduce randydance.mp3 con getcustomasset
--- Si el executor no tiene KeyframeSequenceProvider, cae a intentar
--- cargar el .rbxm por InsertService o a avisar sin publicar nada.
+-- loader.lua — va en tu repo de GitHub. Se carga con loadstring.
+-- Sin convertidor .anim→.rbxm: descarga RandyDance.rbxm directo del repo,
+-- lo parsea como XML, construye un KeyframeSequence y lo registra con
+-- KeyframeSequenceProvider para obtener un rbxassetid:// temporal de cliente
+-- (no publicado). Si el ejecutor no expone ese servicio, avisa y para.
+-- Sonido: randydance.mp3 vía getcustomasset, o randydance_SOUND_ID.txt.
 
 local Players     = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
 local Backpack    = LocalPlayer:WaitForChild("Backpack")
-local RS          = game:GetService("ReplicatedStorage")
 
-local REPO_RAW = "https://raw.githubusercontent.com/https://raw.githubusercontent.com/mryunito561-lgtm/Another-yunito/refs/heads/main"
+local REPO_RAW = "https://raw.githubusercontent.com/mryunito561-lgtm/Another-yunito/main/"
 
 --------------------------------------------------------------------------
--- 1. descargar el rbxm
+-- fetch
 --------------------------------------------------------------------------
 local function fetch(url)
     local ok, body = pcall(function() return game:HttpGet(url) end)
@@ -25,33 +21,33 @@ local function fetch(url)
     return nil, tostring(body)
 end
 
+--------------------------------------------------------------------------
+-- 1. descargar el .rbxm
+--------------------------------------------------------------------------
 local rbxmXml, err = fetch(REPO_RAW .. "RandyDance.rbxm")
 if not rbxmXml then
-    warn("[RandyDance] no se pudo descargar RandyDance.rbxm: " .. err)
+    warn("[RandyDance] no se pudo descargar RandyDance.rbxm: " .. tostring(err))
+    return
+end
+if rbxmXml:sub(1, 7) ~= "<roblox" then
+    warn("[RandyDance] RandyDance.rbxm no es XML. Exporta el .rbxm como " ..
+         "Roblox Model XML (.rbxmx) desde Studio y renómbralo a RandyDance.rbxm.")
     return
 end
 
 --------------------------------------------------------------------------
--- 2. parsear el XML del rbxm a KeyframeSequence en runtime
---    El .rbxm generado por anim_to_rbxm.py es XML simple: un
---    <Item class="KeyframeSequence"> con <Item class="Keyframe"> y
---    <Item class="Pose">. Los reconstruimos como Instances reales.
+-- 2. parsear el XML a KeyframeSequence
 --------------------------------------------------------------------------
-local function parsePoseCFrame(poseItem)
-    -- leer X,Y,Z y la matriz R00..R22 del XML
+local function parsePoseCFrame(block)
     local function tag(name)
-        local v = poseItem:match("<" .. name .. ">([^<]*)</" .. name .. ">")
+        local v = block:match("<" .. name .. ">([^<]*)</" .. name .. ">")
         return v and tonumber(v) or 0
     end
     local x, y, z = tag("X"), tag("Y"), tag("Z")
     local r00, r01, r02 = tag("R00"), tag("R01"), tag("R02")
     local r10, r11, r12 = tag("R10"), tag("R11"), tag("R12")
     local r20, r21, r22 = tag("R20"), tag("R21"), tag("R22")
-    local ok, cf = pcall(CFrame.new,
-        x, y, z,
-        r00, r01, r02,
-        r10, r11, r12,
-        r20, r21, r22)
+    local ok, cf = pcall(CFrame.new, x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22)
     if ok then return cf end
     return CFrame.new(x, y, z)
 end
@@ -59,15 +55,10 @@ end
 local function buildKeyframeSequence(xml)
     local kfs = Instance.new("KeyframeSequence")
     kfs.Name = "RandyDance"
-    -- buscar cada Keyframe
     local pos = 1
     while true do
         local kfStart = xml:find('<Item class="Keyframe"', pos)
         if not kfStart then break end
-        -- delimitar el Item del Keyframe (heurística: siguiente </Item> que
-        -- cierra el Keyframe, no sus Pose hijos)
-        local kfEnd = xml:find('</Item>', kfStart)
-        -- avanzar para incluir todos los Pose: buscar el Keyframe siguiente
         local nextKf = xml:find('<Item class="Keyframe"', kfStart + 1)
         local block = xml:sub(kfStart, (nextKf and nextKf - 1) or #xml)
 
@@ -75,7 +66,6 @@ local function buildKeyframeSequence(xml)
         local timeStr = block:match('<float name="Time">([^<]*)</float>')
         kf.Time = tonumber(timeStr) or 0
 
-        -- poses dentro del bloque
         local ppos = 1
         while true do
             local pStart = block:find('<Item class="Pose"', ppos)
@@ -102,33 +92,35 @@ local function buildKeyframeSequence(xml)
 end
 
 local kfs = buildKeyframeSequence(rbxmXml)
-print("[RandyDance] KeyframeSequence construido, keyframes:", #kfs:GetChildren())
+local keyframeCount = #kfs:GetChildren()
+print("[RandyDance] KeyframeSequence construido, keyframes:", keyframeCount)
+if keyframeCount == 0 then
+    warn("[RandyDance] el XML no contenía Keyframe. Revisa el formato del .rbxm.")
+    return
+end
 
 --------------------------------------------------------------------------
--- 3. registrar el KeyframeSequence para obtener un ID temporal de cliente
---    KeyframeSequenceProvider es un servicio de Studio; algunos executors
---    lo exponen. Sin él, no hay forma de reproducir sin publicar.
+-- 3. registrar el KeyframeSequence (ID temporal de cliente, sin publicar)
 --------------------------------------------------------------------------
 local tempAnimId = nil
-local function tryRegister(kfs)
-    local ok, provider = pcall(function()
-        return game:GetService("KeyframeSequenceProvider")
-    end)
-    if not ok or not provider then
-        return nil, "KeyframeSequenceProvider no disponible"
-    end
+local ok, provider = pcall(function()
+    return game:GetService("KeyframeSequenceProvider")
+end)
+if ok and provider then
     local rok, id = pcall(function()
         return provider:RegisterKeyframeSequence(kfs)
     end)
-    if rok and id then return id end
-    return nil, tostring(id)
+    if rok and id then
+        tempAnimId = id
+    else
+        warn("[RandyDance] RegisterKeyframeSequence rechazó el KFS: " .. tostring(id))
+    end
+else
+    warn("[RandyDance] KeyframeSequenceProvider no disponible en este ejecutor")
 end
 
-tempAnimId, err = tryRegister(kfs)
 if not tempAnimId then
-    warn("[RandyDance] no se pudo registrar el KFS: " .. tostring(err))
-    -- último intento: InsertService con el rbxm como asset local
-    -- (rara vez funciona en executor; se intenta y se avisa)
+    -- intento alternativo: InsertService con el rbxm
     local rok, res = pcall(function()
         return game:GetService("InsertService"):InsertModel("RandyDance.rbxm")
     end)
@@ -136,10 +128,11 @@ if not tempAnimId then
         print("[RandyDance] InsertService devolvió:", res)
     else
         warn("[RandyDance] sin KeyframeSequenceProvider ni InsertService. " ..
-             "Sin publicar a Roblox no hay otra vía para reproducir un KeyframeSequence.")
+             "Sin publicar a Roblox no hay otra vía para reproducir este KeyframeSequence.")
         return
     end
 end
+
 print("[RandyDance] ID temporal:", tempAnimId)
 
 --------------------------------------------------------------------------
@@ -162,8 +155,8 @@ local function playAnim()
     if track then pcall(function() track:Stop() end) end
     local anim = Instance.new("Animation")
     anim.AnimationId = tempAnimId
-    local ok, t = pcall(function() return animator:LoadAnimation(anim) end)
-    if not ok or not t then return false, "load refused" end
+    local lok, t = pcall(function() return animator:LoadAnimation(anim) end)
+    if not lok or not t then return false, "load refused" end
     t.Priority = Enum.AnimationPriority.Action4
     t.Looped = true
     t:Play(0.1)
@@ -176,19 +169,17 @@ local function stopAnim()
 end
 
 local function resolveSoundId()
-    -- 1. randydance_SOUND_ID.txt en el repo
     local idBody = fetch(REPO_RAW .. "randydance_SOUND_ID.txt")
     if idBody then
         local id = idBody:match("rbxassetid://%d+")
         if id then return id, "repo-id" end
     end
-    -- 2. descargar mp3 y getcustomasset
     if getcustomasset and writefile then
         local mp3 = fetch(REPO_RAW .. "randydance.mp3")
         if mp3 and #mp3 > 100 then
             if pcall(writefile, "randydance.mp3", mp3) then
-                local ok, asset = pcall(getcustomasset, "randydance.mp3")
-                if ok and asset then return asset, "customasset" end
+                local ok2, asset = pcall(getcustomasset, "randydance.mp3")
+                if ok2 and asset then return asset, "customasset" end
             end
         end
     end
@@ -227,10 +218,10 @@ local function stopAll()
 end
 
 local function startAll()
-    local ok, e = playAnim()
-    if not ok then
+    local aok, ae = playAnim()
+    if not aok then
         if toggleBtn then toggleBtn.Text = "LOAD FAILED" end
-        print("[RandyDance] anim falló:", e)
+        print("[RandyDance] anim falló:", ae)
         return
     end
     playSound()
@@ -244,14 +235,17 @@ end
 local function buildUi()
     if gui then gui:Destroy() end
     gui = Instance.new("ScreenGui")
-    gui.Name = "RandyDanceUI"; gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true; gui.DisplayOrder = 1013
+    gui.Name = "RandyDanceUI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 1013
     gui.Parent = PlayerGui
 
     toggleBtn = Instance.new("TextButton", gui)
     toggleBtn.Size = UDim2.new(0, 150, 0, 52)
     toggleBtn.Position = UDim2.new(1, -165, 1, -90)
-    toggleBtn.Text = "PLAY"; toggleBtn.TextSize = 16
+    toggleBtn.Text = "PLAY"
+    toggleBtn.TextSize = 16
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.BackgroundColor3 = Color3.fromRGB(60, 130, 80)
     toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -268,8 +262,10 @@ local existing = Backpack:FindFirstChild("RandyDance")
 if existing then existing:Destroy() end
 
 local tool = Instance.new("Tool")
-tool.Name = "RandyDance"; tool.CanBeDropped = false
-tool.RequiresHandle = false; tool.ToolTip = "RandyDance"
+tool.Name = "RandyDance"
+tool.CanBeDropped = false
+tool.RequiresHandle = false
+tool.ToolTip = "RandyDance"
 
 tool.Equipped:Connect(buildUi)
 tool.Unequipped:Connect(function()
@@ -284,4 +280,4 @@ tool.AncestryChanged:Connect(function(_, parent)
 end)
 
 tool.Parent = Backpack
-print("[RandyDance] v3 cargado — sin publicar a Roblox")
+print("[RandyDance] loader cargado")
